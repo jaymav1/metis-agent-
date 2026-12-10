@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex"><title>Connect wallet</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:0;padding:24px 16px;background:#0f1419;color:#e8eaed;max-width:460px;margin:auto}
+h1{font-size:20px}p{line-height:1.5;color:#c4c7cc}button,a.b{display:block;width:100%;box-sizing:border-box;text-align:center;padding:14px;margin:10px 0;border:0;border-radius:10px;background:#00d2ff;color:#001018;font-size:16px;font-weight:600;text-decoration:none}
+button.s,a.s{background:#2a3139;color:#e8eaed}button:disabled{opacity:.5}
+#msg{padding:10px;border-radius:8px;background:#1b222a;min-height:20px;word-break:break-word}.err{color:#ff8a80}.ok{color:#7be495}
+code{font-size:12px;word-break:break-all}
+</style></head><body>
+<h1 id="t">Metis wallet</h1>
+<p id="d">Loading...</p>
+<button id="go" style="display:none"></button>
+<div id="open" style="display:none">
+<p>No wallet found in this browser. Open this page inside your wallet app:</p>
+<a class="b" id="mm" href="#">Open in MetaMask</a><a class="b s" id="tw" href="#">Open in Trust Wallet</a><button class="s" id="cp">Copy link</button>
+</div>
+<div id="msg"></div>
+<p style="font-size:12px">This page never asks for your seed phrase or private key. You only approve a signature in your own wallet.</p>
+<script src="/p/connect.js"></script>
+</body></html>

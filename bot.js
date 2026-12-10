@@ -1,0 +1,214 @@
+// Telegram front-end for the requester agent. All hiring/verification logic lives in hire.js.
+import fs from 'fs';
+import crypto from 'crypto';
+import path from 'path';
+import { Telegraf, Markup } from 'telegraf';
+import { ethers } from 'ethers';
+import { env, rpc, escrowAt, ERC20, preflight } from './lib.js';
+
+await preflight('bot');
+import { hire, link, settle } from './hire.js';
+import { createConnect, createLinks, deepLinks } from './connect.js';
+import { createUserData } from './userdata.js';
+
+const bot = new Telegraf(env.BOT_TOKEN);
+bot.catch((e) => console.error('bot error', e));
+process.on('unhandledRejection', (e) => console.error('unhandled rejection', e?.message || e)); // one failed Telegram reply or bad update must not kill the bot
+// Independent judge: users cannot approve/reject. Only this key can settle.
+const verifierWallet = new ethers.Wallet(env.VERIFIER_KEY, rpc);
+const key = crypto.scryptSync(env.WALLET_SECRET, 'metis-research', 32);
+const DB = env.WALLET_DB || 'wallets.json'; // point to a persistent volume in production
+try { fs.accessSync(path.dirname(path.resolve(DB)), fs.constants.W_OK); } catch { console.error('WALLET_DB folder is not writable: ' + DB + ' (on Railway, add a Volume mounted at /data)'); process.exit(1); }
+const db = fs.existsSync(DB) ? JSON.parse(fs.readFileSync(DB)) : {};
+const enc = (pk) => { const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const d = Buffer.concat([c.update(pk, 'utf8'), c.final()]); return [iv, c.getAuthTag(), d].map((b) => b.toString('hex')).join('.'); };
+const dec = (s) => { const [iv, tag, d] = s.split('.').map((h) => Buffer.from(h, 'hex'));
+  const c = crypto.createDecipheriv('aes-256-gcm', key, iv); c.setAuthTag(tag);
+  return Buffer.concat([c.update(d), c.final()]).toString('utf8'); };
+const addrToUid = new Map();
+for (const [uid, e] of Object.entries(db)) { try { addrToUid.set(new ethers.Wallet(dec(e)).address.toLowerCase(), Number(uid)); } catch { /* skip unreadable */ } }
+const uidFor = (addr) => addrToUid.get(String(addr).toLowerCase());
+// Bot-held wallets are RETIRED: no new ones are ever created. Existing ones stay only so their owners can /exportkey and move their funds.
+const walletFor = (id) => {
+  if (!db[id]) throw new Error('You have no old bot wallet. Use /connect to link your own wallet.');
+  return new ethers.Wallet(dec(db[id]), rpc);
+};
+const lc = (x) => String(x).toLowerCase();
+// Wallets the user connects with /connect (they hold the key; we only know the address).
+const links = createLinks(env.LINKS_DB || path.join(path.dirname(path.resolve(DB)), 'links.json'));
+// Addresses that may not be linked as a user wallet: old bot wallets, our own project wallets and contracts.
+const projectAddrs = new Set([verifierWallet.address, env.ESCROW, env.TOKEN, ...(env.PROJECT_WALLETS || '').split(',')].map((x) => lc(x.trim())).filter(Boolean));
+const isBlocked = (a) => uidFor(a) !== undefined ? 'That is an old bot-created wallet. Connect your own wallet (MetaMask, Trust Wallet), not one made by this bot.'
+  : projectAddrs.has(lc(a)) ? 'That address belongs to the project and cannot be linked as a user wallet.' : null;
+const connect = env.PUBLIC_URL ? createConnect({ publicUrl: env.PUBLIC_URL, port: Number(env.PORT || 3000), links, isBlocked }) : null;
+if (connect) { await connect.start(); console.log('wallet connect page on ' + env.PUBLIC_URL); } else console.error('PUBLIC_URL is not set: /connect and /check are disabled until you set it (your Railway public domain for this service).');
+const err = (e) => 'Failed: ' + (e.shortMessage || e.message);
+// Per-user records for /export: current Telegram username, activity by month (UTC) and an admin note. Keep it on the same Volume as the wallets.
+const userdata = createUserData({ file: env.WALLET_META || DB + '.meta.json', explorer: env.EXPLORER_API });
+bot.use((ctx, next) => { try { if (ctx.from && !ctx.from.is_bot) userdata.touch(ctx.from); } catch { /* never block a command */ } return next(); });
+
+const price = () => env.PRICE_USDC || '1';
+bot.start((ctx) => ctx.reply(`Metis Agent 🌿\n\nYou use your OWN wallet (MetaMask or Trust Wallet). This bot never holds your keys.\n\n/connect - link your wallet (one time, free)\n/check <0xaddress> - paid on-chain due-diligence report (${price()} m.USDC), facts re-verified against the chain by an independent verifier. You approve the payment in your wallet.\n/wallet - your linked wallet and balances\n/refund <id> - if the provider never delivered\n/disconnect - unlink your wallet\n\nOld bot-created wallets: /exportkey shows the key so you can move your funds. Swaps and Aave are paused until they are signed from your own wallet.` + (env.PRIVACY_URL ? '\n\nPrivacy policy: ' + env.PRIVACY_URL : ''),
+  Markup.inlineKeyboard([Markup.button.callback('🔗 Connect wallet', 'cw')])));
+bot.action('cw', async (ctx) => { await ctx.answerCbQuery().catch(() => {}); return startConnect(ctx); });
+
+const pendingLink = new Map(); // uid -> cancel()
+async function startConnect(ctx) {
+  if (ctx.chat?.type !== 'private') return ctx.reply('Send /connect to me in a private chat.');
+  if (!connect) return ctx.reply('Wallet connect is not set up yet. Please try again later.');
+  const uid = ctx.from.id; pendingLink.get(uid)?.();
+  const r = connect.requestLink(uid), dl = deepLinks(r.url); pendingLink.set(uid, r.cancel);
+  const cur = links.get(uid);
+  await ctx.reply((cur ? `Currently linked: ${cur}\nLinking again replaces it.\n\n` : '') + 'Open this in your wallet app (the link works for 10 minutes), then tap Connect and sign. It costs nothing and gives me no access to your funds.\n\nOr copy this link into your wallet browser:\n' + r.url,
+    { link_preview_options: { is_disabled: true }, ...Markup.inlineKeyboard([[Markup.button.url('🦊 Open in MetaMask', dl.metamask)], [Markup.button.url('🛡 Open in Trust Wallet', dl.trust)]]) });
+  r.done.then(({ address }) => ctx.reply(`✅ Wallet connected:\n${address}\n\nNow send /check 0xAddress. You need at least ${price()} m.USDC and a little METIS (gas, only for the one-time approval) on Metis Andromeda.`))
+    .catch((e) => { if (e.message !== 'cancelled') ctx.reply('Wallet connect failed: ' + e.message).catch(() => {}); })
+    .finally(() => { if (pendingLink.get(uid) === r.cancel) pendingLink.delete(uid); });
+}
+bot.command('connect', startConnect);
+bot.command('disconnect', (ctx) => ctx.reply(links.remove(ctx.from.id) ? 'Wallet unlinked. Send /connect to link a wallet again.' : 'You have no linked wallet.'));
+
+bot.command('exportkey', (ctx) => ctx.chat.type !== 'private' ? ctx.reply('Send /exportkey to me in a private chat, never in a group.') : !db[ctx.from.id] ? ctx.reply('You have no old bot-created wallet. Wallets you link with /connect are yours: the bot never had their key.') : ctx.reply('This shows your old bot wallet private key in this chat. Anyone who sees it controls your funds. Delete the message after you save it. Continue?',
+  Markup.inlineKeyboard([Markup.button.callback('Show my key', 'xk:' + ctx.from.id), Markup.button.callback('Cancel', 'xn')])));
+bot.action('xn', async (ctx) => { await ctx.answerCbQuery('Cancelled').catch(() => {}); await ctx.editMessageReplyMarkup().catch(() => {}); });
+bot.action(/^xk:(\d+)$/, async (ctx) => {
+  await ctx.answerCbQuery().catch(() => {}); await ctx.editMessageReplyMarkup().catch(() => {});
+  if (String(ctx.from.id) !== ctx.match[1] || ctx.chat?.type !== 'private') return;
+  const w = walletFor(ctx.from.id);
+  // Tap the key to copy it (protect_content would block copying, which made people retype it and make typos). Hex only, so no HTML escaping is needed.
+  const m = await ctx.reply('Your wallet address:\n<code>' + w.address + '</code>\n\nPrivate key (tap it to copy, paste it into MetaMask or Trust Wallet via Import account; I delete this message in 60 seconds):\n<code>' + dec(db[ctx.from.id]) + '</code>', { parse_mode: 'HTML' });
+  setTimeout(() => ctx.deleteMessage(m.message_id).catch(() => {}), 60000);
+});
+
+bot.command('wallet', async (ctx) => {
+  try {
+    const t = new ethers.Contract(env.TOKEN, ERC20, rpc), uid = ctx.from.id, lines = [];
+    const show = async (a) => { const [m, u] = await Promise.all([rpc.getBalance(a), t.balanceOf(a)]); return `${a}\nMETIS: ${ethers.formatEther(m)}\nm.USDC: ${ethers.formatUnits(u, 6)}`; };
+    const mine = links.get(uid);
+    if (mine) lines.push('Your wallet (you hold the key):\n' + await show(mine));
+    else lines.push('No wallet linked yet. Send /connect.');
+    if (db[uid]) lines.push('Old bot wallet (move funds out, then /exportkey):\n' + await show(walletFor(uid).address));
+    await ctx.reply(lines.join('\n\n'));
+  } catch (e) { console.error('wallet error', e); await ctx.reply(err(e)).catch(() => {}); }
+});
+
+const active = new Set(), last = new Map();
+async function runCheck(ctx, addr) {
+  const uid = ctx.from.id;
+  try {
+    const mine = links.get(uid);
+    if (!mine) return ctx.reply('Connect your own wallet first: /connect');
+    const payer = {
+      address: mine,
+      authorize: async ({ typed, needApproval, amount, summary }) => {
+        const rq = connect.requestSign(uid, { address: mine, typed, needApproval, amount, summary }), dl = deepLinks(rq.url);
+        await ctx.reply(`✍️ Open your wallet to approve the payment: ${summary}.` + (needApproval ? '\nFirst use only: a one-time USDC permission (needs a little METIS for gas), then the signature.' : '\nSigning is free of gas.') + `\nThe link works for 10 minutes. Use the same wallet account as ${mine}.\n\nOr copy: ${rq.url}`,
+          { link_preview_options: { is_disabled: true }, ...Markup.inlineKeyboard([[Markup.button.url('🦊 Open in MetaMask', dl.metamask)], [Markup.button.url('🛡 Open in Trust Wallet', dl.trust)]]) });
+        return rq.done;
+      },
+    };
+    const r = await hire({ payer, verifierWallet, question: `On-chain due diligence report for ${addr}`, log: (m) => ctx.reply(m) });
+    if (r.paid) await ctx.reply(`✅ Facts re-verified on-chain, provider paid.\n${link(r.tx)}\n\n${r.answer}`);
+    else await ctx.reply(`❌ Verifier rejected: ${r.reason}. Payment blocked, you were refunded. Reason is recorded on-chain.\n${link(r.tx)}`);
+  } catch (e) {
+    await ctx.reply(err(e) + (e.taskId ? `\nTask #${e.taskId} is still escrowed. If never delivered: /refund ${e.taskId} after 1h. If delivered, the verifier settles it, or it auto-pays the provider after 24h.` : '')).catch(() => {});
+  } finally { active.delete(uid); }
+}
+
+bot.command('check', (ctx) => {
+  const addr = ctx.message.text.split(' ')[1], uid = ctx.from.id;
+  if (!addr || !ethers.isAddress(addr)) return ctx.reply('Usage: /check 0xTokenOrWalletAddress (on Metis Andromeda)');
+  if (!connect) return ctx.reply('Wallet connect is not set up yet. Please try again later.');
+  if (!links.get(uid)) return ctx.reply('Connect your own wallet first: /connect');
+  if (active.has(uid)) return ctx.reply('Your previous request is still running, please wait.');
+  if (Date.now() - (last.get(uid) || 0) < 15000) return ctx.reply('Please wait a few seconds between requests.');
+  active.add(uid); last.set(uid, Date.now());
+  runCheck(ctx, addr); // not awaited: a request takes ~1 min and must not block other users
+});
+
+// The project's verifier key sends the refund (and pays the gas) but the funds always go back to the requester recorded on-chain.
+bot.command('refund', async (ctx) => {
+  const id = ctx.message.text.split(' ')[1]; if (!/^\d+$/.test(id || '')) return ctx.reply('Usage: /refund <id>');
+  try {
+    const uid = ctx.from.id, t = await escrowAt(rpc).tasks(id);
+    const mine = [links.get(uid), db[uid] && walletFor(uid).address].filter(Boolean).map(lc);
+    if (!mine.includes(lc(t[0]))) return ctx.reply(`Task #${id} was not paid from your wallet.`);
+    const r = await settle(async () => (await escrowAt(verifierWallet).refundExpired(id)).wait());
+    ctx.reply(`✅ Refunded #${id} to ${t[0]}\n${link(r.hash)}`);
+  } catch (e) { ctx.reply(err(e)); }
+});
+
+// Admin-only reporting for programme reviewers (e.g. Metis Rise). Set ADMIN_IDS to your own Telegram user id(s), comma separated.
+// Without ADMIN_IDS these commands do nothing. Output never includes keys: only Telegram id and wallet address.
+const ADMINS = new Set((env.ADMIN_IDS || '').split(',').map((s) => s.trim()).filter(Boolean));
+const isAdmin = (ctx) => ctx.chat?.type === 'private' && ADMINS.has(String(ctx.from?.id));
+const notAdmin = (ctx) => ctx.reply(`Admin only. Your Telegram ID is ${ctx.from?.id}. If this is you, set ADMIN_IDS to it on the bot service and redeploy.`).catch(() => {});
+bot.command('stats', (ctx) => { if (!isAdmin(ctx)) return notAdmin(ctx); ctx.reply(`Linked own wallets: ${links.size()}\nOld bot wallets (retired): ${addrToUid.size}\nUse /export for the Telegram id and wallet list. Payments per wallet are visible on the explorer (TaskEscrow Created events).`).catch(() => {}); });
+bot.command('export', async (ctx) => {
+  if (!isAdmin(ctx)) return notAdmin(ctx);
+  const arg = (ctx.message.text.trim().split(/\s+/)[1] || '').trim();
+  if (arg && !/^\d{4}-\d{2}$/.test(arg)) return ctx.reply('Usage:\n/export  (everything, plus one file per month)\n/export 2026-11  (one month only)');
+  try {
+    const wallets = new Map(), types = new Map();
+    for (const [a, u] of addrToUid.entries()) { wallets.set(String(u), ethers.getAddress(a)); types.set(String(u), 'bot'); }
+    for (const [u, a] of links.entries()) { wallets.set(String(u), a); types.set(String(u), 'linked'); } // a linked own wallet replaces the old bot one in the list
+    await ctx.reply('Refreshing usernames and on-chain activity. This can take a minute...');
+    const u = await userdata.refreshUsernames([...wallets.keys()], (id) => bot.telegram.getChat(Number(id)));
+    const c = await userdata.refreshChain(wallets);
+    const out = userdata.buildCsvs(wallets, arg || undefined, types);
+    if (out.all) await ctx.replyWithDocument({ source: Buffer.from(out.all), filename: 'users-all.csv' });
+    for (const [m, csv] of Object.entries(out.months)) await ctx.replyWithDocument({ source: Buffer.from(csv), filename: `users-${m}.csv` });
+    await ctx.reply(`Done. Usernames refreshed: ${u.ok}, unavailable (kept last known): ${u.failed}. On-chain activity refreshed: ${c.ok}, failed: ${c.failed}.\nMonths are UTC. A user is in a month if they used the bot (recorded since ${out.since}) or their wallet sent a transaction that month. Add notes with /note <telegram_id> <text>.`);
+  } catch (e) { await ctx.reply(err(e)).catch(() => {}); }
+});
+bot.command('note', (ctx) => {
+  if (!isAdmin(ctx)) return notAdmin(ctx);
+  const [, uid, ...rest] = ctx.message.text.trim().split(/\s+/);
+  if (!/^\d+$/.test(uid || '') || !(db[uid] || links.get(uid))) return ctx.reply('Usage: /note <telegram_id> <text>  (for example: /note 123456 owner test wallet). Leave the text empty to clear it. The id must have a wallet.');
+  userdata.setNote(uid, rest.join(' ').slice(0, 120));
+  return ctx.reply(rest.length ? `Note saved for ${uid}.` : `Note cleared for ${uid}.`);
+});
+
+// ---- Supervised recovery for a user who lost Telegram access. NEVER shows a key: it sweeps funds to an address the user proves they control.
+// Only works for Telegram ids you list in RECOVER_ALLOW (comma separated). Add the id, redeploy, run the recovery, then remove it again.
+const RECOVER_ALLOW = new Set((env.RECOVER_ALLOW || '').split(',').map((s) => s.trim()).filter(Boolean));
+const recoverPending = new Map(); // id -> { admin, uid, to, expires }
+bot.command('recover', async (ctx) => {
+  if (!isAdmin(ctx)) return notAdmin(ctx);
+  const [, uidTxt, toTxt] = ctx.message.text.trim().split(/\s+/);
+  try {
+    if (!uidTxt || !toTxt || !ethers.isAddress(toTxt)) return ctx.reply('Usage: /recover <telegram_id> <destination 0x address>\nThe id must be listed in RECOVER_ALLOW first.');
+    if (!RECOVER_ALLOW.has(uidTxt)) return ctx.reply('That Telegram id is not in RECOVER_ALLOW. Add it on the bot service, redeploy, then try again.');
+    if (!db[uidTxt]) return ctx.reply('No bot wallet for that Telegram id.');
+    const to = ethers.getAddress(toTxt);
+    if (uidFor(to) !== undefined || to === ethers.ZeroAddress || to.toLowerCase() === String(env.ESCROW).toLowerCase() || to.toLowerCase() === String(env.TOKEN).toLowerCase()) return ctx.reply('Destination is not allowed (it is a bot wallet, the escrow, the token, or the zero address).');
+    const w = walletFor(uidTxt);
+    const tok = new ethers.Contract(env.TOKEN, ERC20, rpc);
+    const [m, u] = await Promise.all([rpc.getBalance(w.address), tok.balanceOf(w.address)]);
+    const id = crypto.randomBytes(6).toString('hex');
+    recoverPending.set(id, { admin: ctx.from.id, uid: uidTxt, to, expires: Date.now() + 120000 });
+    await ctx.reply(`RECOVERY for Telegram id ${uidTxt}\nFrom bot wallet: ${w.address}\nTo: ${to}\nUSDC ${ethers.formatUnits(u, 6)}, METIS ${ethers.formatEther(m)}\n\nOnly confirm if you have verified this person. It cannot be undone. Confirm within 2 minutes.`,
+      Markup.inlineKeyboard([Markup.button.callback('✅ Send everything', 'rc:' + id), Markup.button.callback('Cancel', 'rn:' + id)]));
+  } catch (e) { ctx.reply(err(e)).catch(() => {}); }
+});
+bot.action(/^rn:(\w+)$/, async (ctx) => { recoverPending.delete(ctx.match[1]); await ctx.answerCbQuery('Cancelled').catch(() => {}); await ctx.editMessageReplyMarkup().catch(() => {}); });
+bot.action(/^rc:(\w+)$/, async (ctx) => {
+  const p = recoverPending.get(ctx.match[1]);
+  await ctx.answerCbQuery().catch(() => {}); await ctx.editMessageReplyMarkup().catch(() => {});
+  if (!p || p.admin !== ctx.from.id || !isAdmin(ctx) || p.expires < Date.now()) return ctx.reply('That recovery request expired. Send /recover again.');
+  recoverPending.delete(ctx.match[1]);
+  try {
+    const w = walletFor(p.uid), tok = new ethers.Contract(env.TOKEN, [...ERC20, 'function transfer(address,uint256) returns (bool)'], w);
+    console.log(`RECOVERY by admin ${ctx.from.id}: telegram ${p.uid} wallet ${w.address} -> ${p.to}`);
+    const u = await tok.balanceOf(w.address);
+    if (u > 0n) { const r = await (await tok.transfer(p.to, u)).wait(); await ctx.reply(`✅ USDC ${ethers.formatUnits(u, 6)} sent\n${link(r.hash)}`); }
+    const fee = (await rpc.getFeeData()).gasPrice ?? 0n, reserve = fee * 21000n * 3n;
+    const m = await rpc.getBalance(w.address);
+    if (m > reserve) { const r = await (await w.sendTransaction({ to: p.to, value: m - reserve, gasLimit: 21000n })).wait(); await ctx.reply(`✅ METIS ${ethers.formatEther(m - reserve)} sent\n${link(r.hash)}`); }
+    else await ctx.reply('METIS left in the wallet is too small to send after gas.');
+    await ctx.reply('Recovery finished. Remove this id from RECOVER_ALLOW and redeploy.');
+  } catch (e) { await ctx.reply(err(e) + '\nCheck the wallet balance and the explorer before trying again.').catch(() => {}); }
+});
+
+for (const c of ['swap', 'supply', 'withdraw', 'position']) bot.command(c, (ctx) => ctx.reply('Swaps and Aave are paused: they will come back once they can be signed from your own wallet. For now use Netswap or Aave directly from your wallet. /check works with your connected wallet.'));
+bot.launch(); console.log('Due diligence task agent bot running');
